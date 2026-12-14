@@ -1,13 +1,21 @@
 """
 app.py — Interface Streamlit « Panier du Dirham ».
 
-Lancement (voir README) : streamlit run app.py
-Cette interface ne contient AUCUN calcul financier lourd : elle appelle les modules de src/.
+Lancement : streamlit run app.py
+
+Source de données UNIQUE : le fichier Excel « Cours_de_change.xlsx », onglet « Cours FX »
+(colonnes : Date, EURMAD, USDMAD, EURUSD). Il suffit de le déposer dans la barre latérale
+chaque jour : l'historique est entièrement remplacé par son contenu et tous les calculs
+sont refaits automatiquement.
+
+Les calculs financiers restent dans src/calculations.py ; les graphiques d'origine dans src/charts.py.
 """
 
 from __future__ import annotations
 
+import io
 import logging
+import re
 import sys
 from pathlib import Path
 
@@ -21,8 +29,6 @@ sys.path.insert(0, str(ROOT))
 
 from src import calculations as calc  # noqa: E402
 from src import charts  # noqa: E402
-from src import data_manager as dm  # noqa: E402
-from src.investing_scraper import read_investing_file  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s : %(message)s")
 
@@ -32,9 +38,78 @@ st.title("🏦 PANIER DU DIRHAM")
 st.caption("Analyse, calcul et suivi des cours théoriques USD/MAD et EUR/MAD "
            "à partir du panier de devises du Dirham.")
 
+SHEET_NAME = "Cours FX"
+
+# Colonnes du fichier Excel -> colonnes internes utilisées par src/calculations.py
+COLUMN_MAP = {
+    "DATE": "Date",
+    "EURMAD": "EUR_MAD_BAM",
+    "USDMAD": "USD_MAD_BAM",
+    "EURUSD": "EUR_USD",
+}
+
 
 # ---------------------------------------------------------------------------
-# Fonctions utilitaires : formats et données
+# Lecture du fichier Excel
+# ---------------------------------------------------------------------------
+def _normalize(name: object) -> str:
+    """'EUR/MAD', 'eur_mad', 'EUR MAD' -> 'EURMAD'."""
+    return re.sub(r"[^A-Z]", "", str(name).upper())
+
+
+@st.cache_data(show_spinner=False)
+def load_fx_file(content: bytes) -> tuple[pd.DataFrame, dict]:
+    """
+    Lit l'onglet « Cours FX » et renvoie (historique, infos de contrôle).
+
+    L'historique est trié par date croissante, sans doublon de date, avec les colonnes
+    Date, EUR_MAD_BAM, USD_MAD_BAM, EUR_USD.
+    """
+    xls = pd.ExcelFile(io.BytesIO(content))
+    sheet = next((s for s in xls.sheet_names if s.strip().lower() == SHEET_NAME.lower()), None)
+    if sheet is None:
+        raise ValueError(f"Onglet « {SHEET_NAME} » introuvable (onglets présents : "
+                         f"{', '.join(xls.sheet_names)}).")
+
+    raw = pd.read_excel(xls, sheet_name=sheet)
+    raw = raw.loc[:, [c for c in raw.columns if not str(c).startswith("Unnamed")]]
+    raw.columns = [_normalize(c) for c in raw.columns]
+
+    missing = [c for c in COLUMN_MAP if c not in raw.columns]
+    if missing:
+        raise ValueError("Colonnes manquantes dans l'onglet « Cours FX » : "
+                         + ", ".join(missing) + ". Attendu : Date, EURMAD, USDMAD, EURUSD.")
+
+    df = raw[list(COLUMN_MAP)].rename(columns=COLUMN_MAP)
+    n_brut = len(df)
+
+    df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+    for col in ("EUR_MAD_BAM", "USD_MAD_BAM", "EUR_USD"):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["Date"])
+    n_doublons = int(df["Date"].duplicated().sum())
+    df = df.drop_duplicates(subset="Date", keep="first")
+    df = df.sort_values("Date").reset_index(drop=True)
+
+    if df.empty:
+        raise ValueError("Aucune ligne exploitable dans l'onglet « Cours FX ».")
+
+    infos = {
+        "lignes_lues": n_brut,
+        "lignes_utilisees": len(df),
+        "doublons_ignores": n_doublons,
+        "manquants": {
+            "EUR/MAD": df.loc[df["EUR_MAD_BAM"].isna(), "Date"].tolist(),
+            "USD/MAD": df.loc[df["USD_MAD_BAM"].isna(), "Date"].tolist(),
+            "EUR/USD": df.loc[df["EUR_USD"].isna(), "Date"].tolist(),
+        },
+    }
+    return df, infos
+
+
+# ---------------------------------------------------------------------------
+# Fonctions utilitaires : formats, exports et données
 # ---------------------------------------------------------------------------
 def fmt_date(ts) -> str:
     """Affiche une date au format français JJ/MM/AAAA."""
@@ -49,12 +124,26 @@ def last_valid(df: pd.DataFrame, col: str):
     return s["Date"].iloc[-1], s[col].iloc[-1]
 
 
+def export_csv_bytes(df: pd.DataFrame) -> bytes:
+    """CSV (UTF-8 avec BOM pour une ouverture directe dans Excel)."""
+    return df.to_csv(index=False).encode("utf-8-sig")
+
+
+def export_excel_bytes(sheets: dict[str, pd.DataFrame]) -> bytes:
+    """Classeur Excel avec une feuille par DataFrame."""
+    buffer = io.BytesIO()
+    with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
+        for name, frame in sheets.items():
+            frame.to_excel(writer, sheet_name=name[:31], index=False)
+    return buffer.getvalue()
+
+
 def build_spread_table(results: pd.DataFrame, history: pd.DataFrame, cur: str) -> pd.DataFrame:
     """
     Tableau du spread de liquidité pour une devise (cur = "USD" ou "EUR").
 
     - Cours central           = cours théorique calculé (colonne <cur>_MAD_calcule)
-    - Cours de référence      = cours BAM observé à la même date (colonne <cur>_MAD_BAM)
+    - Cours de référence      = cours du fichier Excel à la même date (colonne <cur>_MAD_BAM)
     - Spread de liquidité     = cours de référence − cours central
     - Spread de liquidité (%) = spread / cours central × 100
     Seules les dates disposant des deux cours sont conservées (tri chronologique).
@@ -141,73 +230,34 @@ def show_spread_table(table: pd.DataFrame, label: str, filename: str) -> None:
         }),
         hide_index=True,
     )
-    st.download_button(f"⬇️ {label} (CSV)", dm.export_csv_bytes(table),
+    st.download_button(f"⬇️ {label} (CSV)", export_csv_bytes(table),
                        file_name=filename, mime="text/csv", key=f"dl_{filename}")
 
 
 # ---------------------------------------------------------------------------
-# Chargement initial de l'historique (premier lancement : création du CSV)
+# Barre latérale : import du fichier Excel
 # ---------------------------------------------------------------------------
-try:
-    history = dm.initialize_history()
-except Exception as exc:  # message explicite plutôt qu'une page d'erreur brute
-    st.error(f"Impossible de charger l'historique : {exc}")
-    history = None
+history: pd.DataFrame | None = None
+infos: dict = {}
 
-# Message laissé par l'action précédente (ex. après une mise à jour)
-if "message" in st.session_state:
-    kind, text = st.session_state.pop("message")
-    getattr(st, kind)(text)
-
-# ---------------------------------------------------------------------------
-# Barre latérale : saisie / actualisation des données
-# ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("📂 Données")
+    upload = st.file_uploader(
+        "Importer le fichier Excel des cours (.xlsx)", type=["xlsx"],
+        help="Fichier « Cours_de_change.xlsx », onglet « Cours FX » "
+             "(colonnes : Date, EURMAD, USDMAD, EURUSD). "
+             "À redéposer à chaque actualisation : il remplace l'historique précédent.")
 
-    upload = st.file_uploader("Importer le fichier Excel historique (.xlsx)", type=["xlsx"],
-                              help="Lit l'onglet « cours fx ». Les données existantes sont conservées.")
-    if upload is not None and st.button("Fusionner ce fichier à l'historique"):
+    if upload is not None:
         try:
-            result = dm.import_excel_history(upload)
-            st.session_state["message"] = ("success",
-                f"{len(result['added'])} date(s) ajoutée(s), "
-                f"{len(result['conflicts'])} conflit(s) ignoré(s).")
-        except Exception as exc:
-            st.session_state["message"] = ("error", f"Import impossible : {exc}")
-        st.rerun()
+            history, infos = load_fx_file(upload.getvalue())
+        except Exception as exc:  # message explicite plutôt qu'une page d'erreur brute
+            st.error(f"Lecture impossible : {exc}")
 
-    with st.expander("Source EUR/USD de secours (optionnel)"):
-        st.caption("Utile si Investing.com bloque la lecture automatique.")
-        eurusd_file = st.file_uploader("Fichier CSV ou Excel Investing (Date, Price)",
-                                       type=["csv", "xlsx"], key="eurusd_file")
-        swap_dates = st.checkbox("Dates Excel inversées jour/mois", value=True,
-                                 help="Cochez si les dates Excel ont été lues en jour/mois inversés "
-                                      "(c'est le cas du fichier d'origine). Décochez si vos dates sont justes.")
-
-    if st.button("🔄 Mettre à jour les données", type="primary"):
-        with st.spinner("Récupération de BAM et d'Investing.com…"):
-            try:
-                eurusd_df = None
-                if eurusd_file is not None:
-                    eurusd_df = read_investing_file(eurusd_file, swap_datetime=swap_dates,
-                                                    filename=eurusd_file.name)
-                status = dm.run_update(eurusd_df=eurusd_df)
-                n_err = len(status["erreurs"])
-                st.session_state["message"] = (
-                    "success" if n_err == 0 else "warning",
-                    f"Mise à jour terminée : {status['lignes_ajoutees']} date(s) ajoutée(s)."
-                    + (f" {n_err} avertissement(s), voir l'onglet Mise à jour." if n_err else ""),
-                )
-            except Exception as exc:
-                st.session_state["message"] = ("error", f"Mise à jour impossible : {exc}")
-        st.rerun()
-
-    if history is not None and len(history):
-        st.metric("Dernière date historique", fmt_date(history["Date"].max()))
-    last_status = dm.load_last_update()
-    if last_status:
-        st.caption(f"Dernière mise à jour : {last_status['derniere_maj'].replace('T', ' ')}")
+    if history is not None:
+        st.metric("Dernière date du fichier", fmt_date(history["Date"].max()))
+        st.caption(f"{infos['lignes_utilisees']} date(s) chargée(s) · "
+                   f"du {fmt_date(history['Date'].min())} au {fmt_date(history['Date'].max())}")
 
     st.divider()
     st.header("⚖️ Pondérations")
@@ -222,11 +272,20 @@ with st.sidebar:
     devise = st.selectbox("Devise", ["USD/MAD", "EUR/MAD", "Les deux"], index=2)
 
 if history is None or history.empty:
-    st.info("Aucun historique disponible. Importez votre fichier Excel dans la barre latérale.")
+    st.info("Importez le fichier Excel des cours (onglet « Cours FX ») dans la barre latérale "
+            "pour lancer les calculs.")
     st.stop()
 
+# Avertissements de qualité des données (valeurs manquantes, doublons)
+for label, dates in infos["manquants"].items():
+    if dates:
+        st.warning(f"{len(dates)} date(s) sans cours {label} dans le fichier "
+                   f"(ex. {fmt_date(dates[-1])}). Ces dates sont ignorées pour les calculs qui en dépendent.")
+if infos["doublons_ignores"]:
+    st.warning(f"{infos['doublons_ignores']} date(s) en doublon ignorée(s) (première occurrence conservée).")
+
 # ---------------------------------------------------------------------------
-# Calculs (recalculés à chaque changement de pondération, sans toucher aux données)
+# Calculs (recalculés à chaque changement de fichier ou de pondération)
 # ---------------------------------------------------------------------------
 results_all = calc.compute_theoretical(history, w_usd_pct)
 
@@ -256,12 +315,11 @@ spread_usd = build_spread_table(results, history, "USD")
 # ---------------------------------------------------------------------------
 # Onglets
 # ---------------------------------------------------------------------------
-tab1, tab2, tab3, tab4, tab5 = st.tabs([
+tab1, tab2, tab3, tab4 = st.tabs([
     "📊 Vue d'ensemble",
     "📈 Évolution des cours",
     "📉 Analyse des spread de liquidité",
     "🗂️ Données historiques",
-    "🔄 Mise à jour des données",
 ])
 
 # --- Onglet 1 : vue d'ensemble ----------------------------------------------
@@ -272,9 +330,9 @@ with tab1:
     d_fx, v_fx = last_valid(history, "EUR_USD")
 
     c1, c2, c3 = st.columns(3)
-    c1.metric(f"USD/MAD BAM ({fmt_date(d_usd)})", f"{v_usd:.4f}" if v_usd is not None else "—")
-    c2.metric(f"EUR/MAD BAM ({fmt_date(d_eur)})", f"{v_eur:.4f}" if v_eur is not None else "—")
-    c3.metric(f"EUR/USD Investing ({fmt_date(d_fx)})", f"{v_fx:.4f}" if v_fx is not None else "—")
+    c1.metric(f"USD/MAD ({fmt_date(d_usd)})", f"{v_usd:.4f}" if v_usd is not None else "—")
+    c2.metric(f"EUR/MAD ({fmt_date(d_eur)})", f"{v_eur:.4f}" if v_eur is not None else "—")
+    c3.metric(f"EUR/USD ({fmt_date(d_fx)})", f"{v_fx:.4f}" if v_fx is not None else "—")
 
     st.subheader("Cours théoriques et écarts")
     if results.empty:
@@ -316,7 +374,6 @@ with tab2:
         if devise == "Les deux":
             st.plotly_chart(charts.fig_comparison(results), config=charts.PLOT_CONFIG)
 
-    # Nouveau : évolution du cours EUR/USD
     if eurusd_level.empty:
         st.warning("Aucune donnée EUR/USD à afficher sur cette période.")
     else:
@@ -327,11 +384,9 @@ with tab3:
     if results.empty:
         st.warning("Aucune donnée à afficher.")
     else:
-        # Graphes d'origine conservés
         st.plotly_chart(charts.fig_abs_errors(results), config=charts.PLOT_CONFIG)
         st.plotly_chart(charts.fig_pct_errors(results), config=charts.PLOT_CONFIG)
 
-    # Nouveaux graphes : évolution des spreads de liquidité
     st.subheader("Évolution des spreads de liquidité")
     st.caption("EUR/MAD et USD/MAD : (cours de référence − cours central) / cours central × 100. "
                "EUR/USD : (cours t − cours t-1) / cours t-1.")
@@ -351,10 +406,9 @@ with tab3:
     else:
         st.plotly_chart(fig_eurusd_variation(eurusd_var), config=charts.PLOT_CONFIG)
 
-    # Tableaux
     st.subheader("Tableaux des spreads de liquidité")
     st.caption("Cours central = cours théorique calculé · "
-               "Spread de liquidité = cours de référence (BAM) − cours central.")
+               "Spread de liquidité = cours de référence − cours central.")
     if devise in ("EUR/MAD", "Les deux"):
         show_spread_table(spread_eur, "EUR/MAD", "spread_liquidite_eur_mad.csv")
     if devise in ("USD/MAD", "Les deux"):
@@ -362,18 +416,18 @@ with tab3:
 
 # --- Onglet 4 : données historiques -----------------------------------------
 with tab4:
-    st.subheader("Historique des données réelles")
-    st.dataframe(history, hide_index=True)
+    st.subheader("Historique des données (fichier importé)")
+    st.dataframe(history.sort_values("Date", ascending=False), hide_index=True)
     st.subheader("Résultats calculés (avec les inputs utilisés)")
     st.dataframe(results, hide_index=True)
     st.caption("Les exports contiennent les dates et valeurs non arrondies.")
     d1, d2, d3 = st.columns(3)
-    d1.download_button("⬇️ Réel (CSV)", dm.export_csv_bytes(history),
+    d1.download_button("⬇️ Historique (CSV)", export_csv_bytes(history),
                        file_name="historique_reel.csv", mime="text/csv")
-    d2.download_button("⬇️ Calculs (CSV)", dm.export_csv_bytes(results),
+    d2.download_button("⬇️ Calculs (CSV)", export_csv_bytes(results),
                        file_name="resultats_calcules.csv", mime="text/csv")
     d3.download_button("⬇️ Tout (Excel)",
-                       dm.export_excel_bytes({
+                       export_excel_bytes({
                            "Reel": history,
                            "Calculs": results,
                            "Spread EUR_MAD": spread_eur,
@@ -382,24 +436,3 @@ with tab4:
                        }),
                        file_name="panier_dirham_export.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
-
-# --- Onglet 5 : mise à jour -------------------------------------------------
-with tab5:
-    st.subheader("Dernière mise à jour")
-    status = dm.load_last_update()
-    if status is None:
-        st.info("Aucune mise à jour n'a encore été lancée. Utilisez le bouton de la barre latérale.")
-    else:
-        st.write(f"**Date et heure :** {status['derniere_maj'].replace('T', ' ')}")
-        st.write(f"**Dernière date de l'historique :** {status['derniere_date_historique'] or '—'}")
-        st.metric("Lignes ajoutées", status["lignes_ajoutees"])
-        if status["dates_ajoutees"]:
-            st.write("**Dates ajoutées :** " + ", ".join(status["dates_ajoutees"]))
-        if status["dates_ignorees"]:
-            st.write("**Dates ignorées (déjà présentes) :** " + ", ".join(status["dates_ignorees"]))
-        if status["erreurs"]:
-            st.subheader("Avertissements")
-            for err in status["erreurs"]:
-                st.warning(err)
-        else:
-            st.success("Aucune erreur signalée.")
