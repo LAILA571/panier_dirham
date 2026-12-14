@@ -2,7 +2,7 @@
 app.py — Interface Streamlit « Panier du Dirham ».
 
 Lancement (voir README) : streamlit run app.py
-Cette interface ne contient AUCUN calcul financier : elle appelle les modules de src/.
+Cette interface ne contient AUCUN calcul financier lourd : elle appelle les modules de src/.
 """
 
 from __future__ import annotations
@@ -33,6 +33,9 @@ st.caption("Analyse, calcul et suivi des cours théoriques USD/MAD et EUR/MAD "
            "à partir du panier de devises du Dirham.")
 
 
+# ---------------------------------------------------------------------------
+# Fonctions utilitaires : formats et données
+# ---------------------------------------------------------------------------
 def fmt_date(ts) -> str:
     """Affiche une date au format français JJ/MM/AAAA."""
     return pd.Timestamp(ts).strftime("%d/%m/%Y") if pd.notna(ts) else "—"
@@ -44,6 +47,102 @@ def last_valid(df: pd.DataFrame, col: str):
     if s.empty:
         return None, None
     return s["Date"].iloc[-1], s[col].iloc[-1]
+
+
+def build_spread_table(results: pd.DataFrame, history: pd.DataFrame, cur: str) -> pd.DataFrame:
+    """
+    Tableau du spread de liquidité pour une devise (cur = "USD" ou "EUR").
+
+    - Cours central           = cours théorique calculé (colonne <cur>_MAD_calcule)
+    - Cours de référence      = cours BAM observé à la même date (colonne <cur>_MAD_BAM)
+    - Spread de liquidité     = cours de référence − cours central
+    - Spread de liquidité (%) = spread / cours central × 100
+    Seules les dates disposant des deux cours sont conservées (tri chronologique).
+    """
+    central = results[["Date_calcul", f"{cur}_MAD_calcule"]].rename(
+        columns={"Date_calcul": "Date", f"{cur}_MAD_calcule": "Cours central"})
+    reference = history[["Date", f"{cur}_MAD_BAM"]].rename(
+        columns={f"{cur}_MAD_BAM": "Cours de référence"})
+
+    table = central.merge(reference, on="Date", how="inner").dropna()
+    table["Spread de liquidité"] = table["Cours de référence"] - table["Cours central"]
+    table["Spread de liquidité (%)"] = table["Spread de liquidité"] / table["Cours central"] * 100
+    return table.sort_values("Date").reset_index(drop=True)
+
+
+def build_eurusd_variation(history: pd.DataFrame) -> pd.DataFrame:
+    """
+    Variation journalière du cours EUR/USD : (cours_t − cours_t-1) / cours_t-1.
+    Calculée sur tout l'historique (avant filtrage de période) pour ne pas perdre
+    la première observation de la période sélectionnée.
+    """
+    s = history[["Date", "EUR_USD"]].dropna().sort_values("Date").reset_index(drop=True)
+    s["Variation"] = (s["EUR_USD"] - s["EUR_USD"].shift(1)) / s["EUR_USD"].shift(1)
+    return s.dropna(subset=["Variation"]).reset_index(drop=True)
+
+
+def filter_period(df: pd.DataFrame, col: str, start, end) -> pd.DataFrame:
+    """Restreint un DataFrame à la période choisie (si une période est définie)."""
+    if start is None or end is None:
+        return df
+    return df[df[col].between(start, end)]
+
+
+# ---------------------------------------------------------------------------
+# Fonctions utilitaires : graphiques et affichage
+# ---------------------------------------------------------------------------
+def _base_figure(title: str, yaxis_title: str, yaxis_format: str | None = None) -> go.Figure:
+    fig = go.Figure()
+    fig.update_layout(template="plotly_white", title=title, height=380, hovermode="x unified",
+                      xaxis_title="Date", yaxis_title=yaxis_title, yaxis_tickformat=yaxis_format)
+    return fig
+
+
+def fig_eurusd_level(df: pd.DataFrame) -> go.Figure:
+    """Évolution du cours EUR/USD (niveau)."""
+    fig = _base_figure("Évolution du cours EUR/USD", "EUR/USD")
+    fig.add_trace(go.Scatter(x=df["Date"], y=df["EUR_USD"], mode="lines", name="EUR/USD"))
+    return fig
+
+
+def fig_spread_pct(table: pd.DataFrame, label: str) -> go.Figure:
+    """Évolution du spread de liquidité en % (cours de référence − cours central)."""
+    fig = _base_figure(f"Évolution du spread de liquidité {label} (%)", "Spread de liquidité (%)")
+    fig.add_trace(go.Scatter(x=table["Date"], y=table["Spread de liquidité (%)"],
+                             mode="lines+markers", name=f"Spread {label}"))
+    fig.add_hline(y=0, line_dash="dash", line_color="grey")
+    return fig
+
+
+def fig_eurusd_variation(df: pd.DataFrame) -> go.Figure:
+    """Évolution de la variation journalière EUR/USD : (cours_t − cours_t-1) / cours_t-1."""
+    fig = _base_figure("Évolution du spread EUR/USD : (cours t − cours t-1) / cours t-1",
+                       "Variation", ".2%")
+    fig.add_trace(go.Scatter(x=df["Date"], y=df["Variation"], mode="lines+markers", name="EUR/USD"))
+    fig.add_hline(y=0, line_dash="dash", line_color="grey")
+    return fig
+
+
+def show_spread_table(table: pd.DataFrame, label: str, filename: str) -> None:
+    """Affiche un tableau de spread de liquidité (plus récent en premier) et son export."""
+    st.markdown(f"**{label}**")
+    if table.empty:
+        st.warning(f"Aucune date ne dispose à la fois d'un cours central et d'un cours de référence ({label}).")
+        return
+
+    display = table.sort_values("Date", ascending=False).copy()
+    display["Date"] = display["Date"].dt.strftime("%d/%m/%Y")
+    st.dataframe(
+        display.style.format({
+            "Cours central": "{:.4f}",
+            "Cours de référence": "{:.4f}",
+            "Spread de liquidité": "{:+.4f}",
+            "Spread de liquidité (%)": "{:+.3f} %",
+        }),
+        hide_index=True,
+    )
+    st.download_button(f"⬇️ {label} (CSV)", dm.export_csv_bytes(table),
+                       file_name=filename, mime="text/csv", key=f"dl_{filename}")
 
 
 # ---------------------------------------------------------------------------
@@ -61,7 +160,7 @@ if "message" in st.session_state:
     getattr(st, kind)(text)
 
 # ---------------------------------------------------------------------------
-# Barre latérale
+# Barre latérale : saisie / actualisation des données
 # ---------------------------------------------------------------------------
 with st.sidebar:
     st.header("📂 Données")
@@ -143,16 +242,26 @@ if date_range and isinstance(date_range, tuple) and len(date_range) == 2:
     start, end = pd.Timestamp(date_range[0]), pd.Timestamp(date_range[1])
     results = results_all[results_all["Date_calcul"].between(start, end)]
 else:
+    start, end = None, None
     results = results_all
 
-metrics = calc.compute_metrics(results)
+# Données dérivées utilisées par les onglets 2 et 3
+history_period = filter_period(history, "Date", start, end)
+eurusd_level = history_period[["Date", "EUR_USD"]].dropna()
+eurusd_var = filter_period(build_eurusd_variation(history), "Date", start, end)
+
+spread_eur = build_spread_table(results, history, "EUR")
+spread_usd = build_spread_table(results, history, "USD")
 
 # ---------------------------------------------------------------------------
 # Onglets
 # ---------------------------------------------------------------------------
-tab1, tab2, tab3, tab4, tab5, tab6 = st.tabs([
-    "📊 Vue d'ensemble", "📈 Évolution des cours", "📉 Analyse des écarts",
-    "⚖️ Pondérations et sensibilité", "🗂️ Données historiques", "🔄 Mise à jour des données",
+tab1, tab2, tab3, tab4, tab5 = st.tabs([
+    "📊 Vue d'ensemble",
+    "📈 Évolution des cours",
+    "📉 Analyse des spread de liquidité",
+    "🗂️ Données historiques",
+    "🔄 Mise à jour des données",
 ])
 
 # --- Onglet 1 : vue d'ensemble ----------------------------------------------
@@ -207,54 +316,52 @@ with tab2:
         if devise == "Les deux":
             st.plotly_chart(charts.fig_comparison(results), config=charts.PLOT_CONFIG)
 
-# --- Onglet 3 : analyse des écarts ------------------------------------------
+    # Nouveau : évolution du cours EUR/USD
+    if eurusd_level.empty:
+        st.warning("Aucune donnée EUR/USD à afficher sur cette période.")
+    else:
+        st.plotly_chart(fig_eurusd_level(eurusd_level), config=charts.PLOT_CONFIG)
+
+# --- Onglet 3 : analyse des spread de liquidité -----------------------------
 with tab3:
     if results.empty:
         st.warning("Aucune donnée à afficher.")
     else:
+        # Graphes d'origine conservés
         st.plotly_chart(charts.fig_abs_errors(results), config=charts.PLOT_CONFIG)
         st.plotly_chart(charts.fig_pct_errors(results), config=charts.PLOT_CONFIG)
 
-# --- Onglet 4 : pondérations et sensibilité ---------------------------------
-with tab4:
-    st.caption("Les pondérations se modifient dans la barre latérale ; tout cet onglet se recalcule.")
-    st.subheader("Performance du modèle")
-    if results.empty or metrics["USD"]["n"] == 0:
-        st.warning("Aucune date ne dispose à la fois d'un cours théorique et d'un cours réel BAM.")
+    # Nouveaux graphes : évolution des spreads de liquidité
+    st.subheader("Évolution des spreads de liquidité")
+    st.caption("EUR/MAD et USD/MAD : (cours de référence − cours central) / cours central × 100. "
+               "EUR/USD : (cours t − cours t-1) / cours t-1.")
+
+    if spread_eur.empty:
+        st.warning("Aucun spread de liquidité EUR/MAD à afficher.")
     else:
-        for cur, label in [("USD", "USD/MAD"), ("EUR", "EUR/MAD")]:
-            m = metrics[cur]
-            st.markdown(f"**{label}** — {m['n']} date(s) comparée(s)")
-            k = st.columns(4)
-            k[0].metric("MAE", f"{m['MAE']:.4f}")
-            k[1].metric("RMSE", f"{m['RMSE']:.4f}")
-            k[2].metric("Biais moyen", f"{m['Biais']:+.4f}")
-            k[3].metric("Corrélation", f"{m['Correlation']:.4f}" if pd.notna(m["Correlation"]) else "—")
-            k2 = st.columns(2)
-            k2[0].metric("Erreur moyenne (%)", f"{m['Erreur_pct_moy']:+.3f} %")
-            k2[1].metric("Écart-type des erreurs", f"{m['Ecart_type']:.4f}" if pd.notna(m["Ecart_type"]) else "—")
+        st.plotly_chart(fig_spread_pct(spread_eur, "EUR/MAD"), config=charts.PLOT_CONFIG)
 
-    st.subheader("Comparaison de scénarios")
-    scenarios = st.multiselect("Scénarios USD (%) à comparer", options=list(range(0, 101, 5)),
-                               default=calc.DEFAULT_SCENARIOS)
-    if scenarios:
-        table = calc.compare_scenarios(history, sorted(scenarios))
-        st.dataframe(table.style.format({
-            "Poids USD": "{:.0%}", "Poids EUR": "{:.0%}",
-            "MAE USD/MAD": "{:.4f}", "RMSE USD/MAD": "{:.4f}",
-            "MAE EUR/MAD": "{:.4f}", "RMSE EUR/MAD": "{:.4f}"}), hide_index=True)
+    if spread_usd.empty:
+        st.warning("Aucun spread de liquidité USD/MAD à afficher.")
+    else:
+        st.plotly_chart(fig_spread_pct(spread_usd, "USD/MAD"), config=charts.PLOT_CONFIG)
 
-    st.subheader("Impact du poids USD sur les erreurs")
-    sweep = calc.compare_scenarios(history, list(range(0, 101, 10)))
-    fig = go.Figure()
-    fig.add_trace(go.Scatter(x=sweep["Poids USD"], y=sweep["MAE USD/MAD"], mode="lines+markers", name="MAE USD/MAD"))
-    fig.add_trace(go.Scatter(x=sweep["Poids USD"], y=sweep["MAE EUR/MAD"], mode="lines+markers", name="MAE EUR/MAD"))
-    fig.update_layout(template="plotly_white", height=380, xaxis_title="Poids USD",
-                      yaxis_title="MAE (MAD)", xaxis_tickformat=".0%", hovermode="x unified")
-    st.plotly_chart(fig, config=charts.PLOT_CONFIG)
+    if eurusd_var.empty:
+        st.warning("Pas assez de données EUR/USD pour calculer la variation sur cette période.")
+    else:
+        st.plotly_chart(fig_eurusd_variation(eurusd_var), config=charts.PLOT_CONFIG)
 
-# --- Onglet 5 : données historiques -----------------------------------------
-with tab5:
+    # Tableaux
+    st.subheader("Tableaux des spreads de liquidité")
+    st.caption("Cours central = cours théorique calculé · "
+               "Spread de liquidité = cours de référence (BAM) − cours central.")
+    if devise in ("EUR/MAD", "Les deux"):
+        show_spread_table(spread_eur, "EUR/MAD", "spread_liquidite_eur_mad.csv")
+    if devise in ("USD/MAD", "Les deux"):
+        show_spread_table(spread_usd, "USD/MAD", "spread_liquidite_usd_mad.csv")
+
+# --- Onglet 4 : données historiques -----------------------------------------
+with tab4:
     st.subheader("Historique des données réelles")
     st.dataframe(history, hide_index=True)
     st.subheader("Résultats calculés (avec les inputs utilisés)")
@@ -266,12 +373,18 @@ with tab5:
     d2.download_button("⬇️ Calculs (CSV)", dm.export_csv_bytes(results),
                        file_name="resultats_calcules.csv", mime="text/csv")
     d3.download_button("⬇️ Tout (Excel)",
-                       dm.export_excel_bytes({"Reel": history, "Calculs": results, "Scenarios": calc.compare_scenarios(history)}),
+                       dm.export_excel_bytes({
+                           "Reel": history,
+                           "Calculs": results,
+                           "Spread EUR_MAD": spread_eur,
+                           "Spread USD_MAD": spread_usd,
+                           "Variation EUR_USD": build_eurusd_variation(history),
+                       }),
                        file_name="panier_dirham_export.xlsx",
                        mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
 
-# --- Onglet 6 : mise à jour -------------------------------------------------
-with tab6:
+# --- Onglet 5 : mise à jour -------------------------------------------------
+with tab5:
     st.subheader("Dernière mise à jour")
     status = dm.load_last_update()
     if status is None:
